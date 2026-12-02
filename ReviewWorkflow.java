@@ -5,6 +5,9 @@ import java.time.Instant;
 
 public class ReviewWorkflow {
 
+    /** Diff characters inlined in the prompt; the reviewer reads anything past this from its clone. */
+    static final int MAX_DIFF_CHARS = 120_000;
+
     private final GitHubClient gh;
     private final CodingAgent claude;
     private final Config config;
@@ -76,7 +79,24 @@ public class ReviewWorkflow {
                         + " - review would be ungrounded, skipping to retry next run.");
                 return WorkflowState.ReviewState.NEW;
             }
-            if (diff.length() > 15000) diff = diff.substring(0, 15000) + "\n... (truncated)";
+            // The reviewer runs inside the clone, so a cut diff is not a blind
+            // spot: it is told what was cut and how to read the rest itself.
+            // A 15k cap (a quarter of a typical feature PR) used to leave it
+            // asking for code that was already there, round after round.
+            String fileList = gh.git(GitHubClient.Actor.USER, repoDir,
+                    "diff", "--stat=200", "upstream/" + defaultBranch + "...pr-" + prNumber);
+            String diffNote = "";
+            if (diff.length() > MAX_DIFF_CHARS) {
+                diff = diff.substring(0, MAX_DIFF_CHARS) + "\n... (truncated)";
+                diffNote = """
+
+                        The diff above was cut at %d characters. Your working directory is a
+                        clone with the PR checked out: before reviewing, read the rest with
+                        `git diff upstream/%s...pr-%d -- <file>` or by opening the files, so
+                        every finding rests on code you have actually read. Do not report
+                        something as missing until you have looked for it.
+                        """.formatted(MAX_DIFF_CHARS, defaultBranch, prNumber);
+            }
 
             String prompt = """
                     You are reviewing a pull request for the repository %s.
@@ -87,7 +107,11 @@ public class ReviewWorkflow {
                     PR description:
                     %s
 
+                    Files changed (against %s):
+                    %s
+
                     Changes (diff against %s):
+                    %s
                     %s
 
                     Provide a thorough code review covering:
@@ -103,7 +127,8 @@ public class ReviewWorkflow {
                     End with a one-line overall assessment.
 
                     Output ONLY the review body text, nothing else.
-                    """.formatted(ownerRepo, prNumber, title, author, body, defaultBranch, diff);
+                    """.formatted(ownerRepo, prNumber, title, author, body, defaultBranch,
+                            fileList == null ? "" : fileList, defaultBranch, diff, diffNote);
 
             System.out.println("  Running review...");
             String reviewBody = claude.run(prompt, repoDir, 15);
